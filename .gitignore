@@ -1,0 +1,15 @@
+# Godot 4+ specific ignores
+.godot/
+
+# Godot-specific ignores
+*.translation
+
+# Imported textures and samples (keep .import files)
+.import/
+
+# Local agent / IDE / editor state
+.claude/settings.local.json
+.zcode/
+.DS_Store
+Thumbs.db
+*~
