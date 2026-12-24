@@ -17,6 +17,7 @@ const DebuggerRelay := preload("res://addons/simple_godot_mcp/bridge/debugger_re
 const OpsScene := preload("res://addons/simple_godot_mcp/bridge/ops_scene.gd")
 const OpsMisc := preload("res://addons/simple_godot_mcp/bridge/ops_misc.gd")
 const FileSync := preload("res://addons/simple_godot_mcp/bridge/file_sync.gd")
+const FileOps := preload("res://addons/simple_godot_mcp/bridge/file_ops.gd")
 const ExportAutoloadStrip := preload("res://addons/simple_godot_mcp/bridge/export_autoload_strip.gd")
 const RuntimeOverride := preload("res://addons/simple_godot_mcp/bridge/runtime_override.gd")
 const ToolsScene := preload("res://addons/simple_godot_mcp/tools/tools_scene.gd")
@@ -31,7 +32,7 @@ const MENU_WRITE_MCP := "Simple Godot MCP: Write .mcp.json"
 const WATCH_INTERVAL_SEC := 1.0
 
 const INSTRUCTIONS := """Tools for the live Godot editor and the game it runs. Requests are executed one at a time.
-- Scripts and plain files: edit them directly on disk. Call godot_sync_files(save) BEFORE editing project files so unsaved editor buffers are not lost, and godot_sync_files(reload) AFTER, then godot_validate the scripts.
+- Scripts and plain files: edit them directly on disk. Call godot_sync_files(save) BEFORE editing project files so unsaved editor buffers are not lost, and godot_sync_files(reload) AFTER, then godot_validate the scripts. Use godot_file_ops(move/delete) to rename or delete project files so references and .uid/.import companions stay consistent.
 - Scenes: use godot_scene_tree / godot_edit_scene (auto-opens, auto-saves) rather than hand-editing .tscn files.
 - Run and look: godot_run, godot_logs, godot_screenshot, godot_input_send, godot_runtime_inspect.
 - Debug: launch through godot_debug_set (not godot_run) so breakpoints hit; then godot_debug_state / godot_debug_eval / godot_debug_control.
@@ -46,6 +47,7 @@ var _relay
 var _scene_ops
 var _misc_ops
 var _file_sync
+var _file_ops
 var _export_strip
 var _runtime_override
 
@@ -83,6 +85,7 @@ func _enter_tree() -> void:
 	_misc_ops = OpsMisc.new()
 	_misc_ops.setup_activity()
 	_file_sync = FileSync.new()
+	_file_ops = FileOps.new(_file_sync)
 	scene_saved.connect(func(path: String) -> void:
 		_misc_ops.record_human_event("scene_saved", { "path": path })
 		_file_sync.note_saved(path))
@@ -94,7 +97,7 @@ func _enter_tree() -> void:
 	_registry.add_group(ToolsScene.new(_scene_ops, _misc_ops, self))
 	_registry.add_group(ToolsRun.new(_runtime, _misc_ops, _lsp))
 	_registry.add_group(ToolsDebug.new(_dap, _runtime, _misc_ops, Callable(self, "_prepare_runtime_launch")))
-	_registry.add_group(ToolsEnv.new(_runtime, _misc_ops, _dap, _lsp, _file_sync, Callable(self, "_port_report")))
+	_registry.add_group(ToolsEnv.new(_runtime, _misc_ops, _dap, _lsp, _file_sync, _file_ops, Callable(self, "_port_report")))
 
 	_server = McpServer.new()
 	_server.name = "McpServer"

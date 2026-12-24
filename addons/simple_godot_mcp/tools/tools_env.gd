@@ -1,8 +1,8 @@
 @tool
 extends RefCounted
-## Environment tools (4): bridge/service health, engine class documentation,
-## editor context (what the human just did, what's selected), and file sync
-## between the editor's buffers and files the agent edits directly on disk.
+## Environment tools (5): bridge/service health, engine class documentation,
+## editor context (what the human just did, what's selected), file sync between
+## the editor's buffers and disk, and safe move/delete with reference rewriting.
 
 const S := preload("res://addons/simple_godot_mcp/tools/schema.gd")
 const Result := preload("res://addons/simple_godot_mcp/mcp/result.gd")
@@ -13,11 +13,13 @@ var _dap
 var _lsp
 var _ports: Callable
 var _file_sync
+var _file_ops
 
 
 ## `ports` is a Callable returning {lsp, dap, mcp}.
-func _init(runtime, misc_ops, dap, lsp, file_sync, ports: Callable) -> void:
+func _init(runtime, misc_ops, dap, lsp, file_sync, file_ops, ports: Callable) -> void:
 	_file_sync = file_sync
+	_file_ops = file_ops
 	_runtime = runtime
 	_misc_ops = misc_ops
 	_dap = dap
@@ -62,6 +64,22 @@ func definitions() -> Array:
 			}, ["action"]),
 			"handler": _sync_files,
 		},
+		{
+			"name": "godot_file_ops",
+			"description": "Safely move/rename or delete project files inside the live editor, keeping references and companion files consistent.\n- action='move': move/rename files or folders (moves=[{from, to}]), carrying companion .uid/.import files, rewriting res:// references across project text files, updating ResourceUID and cached resources, and refreshing open tabs. Refuses when affected files have unsaved changes unless force=true. Relative preload paths and runtime-built paths are not rewritten.\n- action='delete': delete files (paths=[...]) with their companion .uid/.import files and close their open tabs. Refuses files still referenced elsewhere in the project (by res://, uid://, or binary dependencies) or with unsaved changes unless force=true. Sends to system trash by default (trash=false deletes permanently).",
+			"inputSchema": S.object({
+				"action": S.choice(["move", "delete"]),
+				"moves": S.array(S.object({
+					"from": S.string("Source res:// or absolute file/folder path"),
+					"to": S.string("Destination res:// or absolute path (trailing '/' keeps the original name)"),
+				}, ["from", "to"]), "move: list of {from, to} pairs"),
+				"paths": S.array(S.string(), "delete: res:// or absolute file paths to delete"),
+				"force": S.boolean("move: proceed despite unsaved affected files. delete: delete even if still referenced or unsaved. Default false"),
+				"dry_run": S.boolean("Preview affected files and references without changing disk. Default false"),
+				"trash": S.boolean("delete: send to system trash (default true) instead of permanent deletion"),
+			}, ["action"]),
+			"handler": _file_ops_handler,
+		},
 	]
 
 
@@ -93,4 +111,14 @@ func _sync_files(args: Dictionary) -> Dictionary:
 			return Result.json(_file_sync.save())
 		"reload":
 			return Result.json(_file_sync.reload(args.get("paths", []), bool(args.get("force", false))))
+	return Result.fail("unknown action: %s" % action)
+
+
+func _file_ops_handler(args: Dictionary) -> Dictionary:
+	var action := str(args.get("action", ""))
+	match action:
+		"move":
+			return Result.from_op(_file_ops.move(args.get("moves", []), bool(args.get("force", false)), bool(args.get("dry_run", false))))
+		"delete":
+			return Result.from_op(_file_ops.delete(args.get("paths", []), bool(args.get("force", false)), bool(args.get("dry_run", false)), bool(args.get("trash", true))))
 	return Result.fail("unknown action: %s" % action)

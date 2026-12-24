@@ -33,7 +33,7 @@ Before launching the game from the editor, the plugin temporarily injects the `S
 - Only loopback is bound, and requests with a non-loopback `Origin` header are rejected.
 - Transport is Streamable HTTP, JSON responses only: no sessions, no SSE (`GET` answers 405).
 
-## Tools (21)
+## Tools (22)
 
 | Group | Tool | What it does |
 |---|---|---|
@@ -58,11 +58,14 @@ Before launching the game from the editor, the plugin temporarily injects the `S
 | | `godot_classdb` | Live engine class API lookup |
 | | `godot_editor_info` | Recent human activity, selection, open scenes |
 | | `godot_sync_files` | `save` before the agent edits files on disk, `reload` after |
+| | `godot_file_ops` | Safely `move` / `delete` project files with `.uid`/`.import` and `res://` reference rewriting |
 
-Scripts and other plain files are edited by the agent directly on disk (its own file tools); `godot_sync_files` keeps the editor consistent with that:
+Scripts and other plain files are edited by the agent directly on disk (its own file tools); `godot_sync_files` keeps the editor consistent with that, and `godot_file_ops` handles renames/moves/deletes safely:
 
-- `save` — flush unsaved scenes and scripts to disk (call before editing files by hand).
-- `reload` — rescan the filesystem, reload open scenes that changed on disk, re-read open scripts into their editor tabs and close the tabs of deleted scripts and scenes. A deleted scene left open would be written back to disk by the editor's next save of all scenes (`save`, or running the game with "save before running"); one with unsaved changes is kept and reported under `deleted_scenes_still_open` until `force: true`. Changes are detected by file hash against what the editor last saw, so no paths are needed; pass `paths` to force specific files. Scripts go through the script editor's own reload (the code that runs when the window regains focus), so the editor's per-tab record stays correct and its "files changed on disk" dialog does not appear afterwards; the user's `auto_reload_scripts_on_external_change` setting is switched on only for that call and restored.
+- `godot_sync_files` `save` — flush unsaved scenes and scripts to disk (call before editing files by hand).
+- `godot_sync_files` `reload` — rescan the filesystem, reload open scenes that changed on disk, re-read open scripts into their editor tabs and close the tabs of deleted scripts and scenes. A deleted scene left open would be written back to disk by the editor's next save of all scenes (`save`, or running the game with "save before running"); one with unsaved changes is kept and reported under `deleted_scenes_still_open` until `force: true`. Changes are detected by file hash against what the editor last saw, so no paths are needed; pass `paths` to force specific files. Scripts go through the script editor's own reload (the code that runs when the window regains focus), so the editor's per-tab record stays correct and its "files changed on disk" dialog does not appear afterwards; the user's `auto_reload_scripts_on_external_change` setting is switched on only for that call and restored.
+- `godot_file_ops` `move` — move or rename files and folders (`moves: [{from, to}]`), carrying companion `.uid`/`.import` files, rewriting `res://` references across project text files, updating `ResourceUID` and cached resources, and refreshing open tabs. Refuses when affected files have unsaved changes unless `force: true`; supports `dry_run: true`. Relative `preload("x.gd")` paths and runtime-constructed paths are not rewritten.
+- `godot_file_ops` `delete` — delete files (`paths: [...]`) with their companion `.uid`/`.import` files and close their open tabs. Refuses files still referenced elsewhere in the project (by `res://`, `uid://`, or binary dependencies) or with unsaved changes unless `force: true`. Sends to the system trash by default (`trash: false` deletes permanently); supports `dry_run: true`.
 - A file that changed on disk **and** has unsaved editor changes is reported under `conflicts` and left alone. `force: true` reloads it anyway, discarding the editor's changes.
 - Other resources the editor has loaded (a theme, a material, any `.tres`) are not tracked: list them in `paths` and the cached instance is refreshed in place (`reloaded_resources`). Otherwise the editor keeps its old copy and writes it back the next time it saves that resource, undoing the edit on disk.
 - `godot_resource` `set` checks every property name first and saves nothing when one is unknown. Theme items that do not exist yet are addressed as `<type>/<colors|constants|font_sizes|fonts|icons|styles>/<name>` or `<type>/base_type`.
@@ -91,6 +94,8 @@ SIMPLE_GODOT_MCP_SELFTEST=sync godot --headless -e --path examples/dev-project
 `inst` checks that `godot_edit_scene`'s `instance_scene` saves a plain instance, without copying the child scene root's properties or script into the parent as overrides.
 
 `sync` covers `godot_sync_files` (change detection, untouched files, explicit paths, conflicts, `force`, deleted scripts and scenes, and that the editor's "changed on disk" dialog does not appear).
+
+`file_ops` covers `godot_file_ops` (companion `.uid` handling, `res://` reference rewriting with path-boundary checks, folder moves, reference refusal on delete, open tab cleanup, `dry_run`, `force`, and protected paths).
 
 `undo` checks that `godot_edit_scene` and `godot_anim_edit` batches register with `EditorUndoRedoManager` so editor Undo / Redo reverts and re-applies them cleanly.
 

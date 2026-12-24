@@ -160,6 +160,29 @@ func reload(paths: Array, force := false) -> Dictionary:
 	return out
 
 
+func forget(path: String) -> void:
+	_hashes.erase(path)
+
+
+func unsaved_paths() -> Dictionary:
+	var out := _as_set(EditorInterface.get_unsaved_scenes())
+	for p in EditorInterface.get_script_editor().get_unsaved_files():
+		out[p] = true
+	return out
+
+
+func close_scene_tab(path: String) -> bool:
+	return _close_scene_tab(path)
+
+
+func open_scene_paths() -> Array:
+	return _open_scene_paths()
+
+
+func open_script_paths() -> Array:
+	return _open_script_paths()
+
+
 # ---- Internals --------------------------------------------------------------------
 
 
