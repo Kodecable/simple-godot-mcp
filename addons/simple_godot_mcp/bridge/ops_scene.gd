@@ -11,8 +11,8 @@ extends RefCounted
 ##
 ## Scene targets auto-open when they are not the currently edited scene
 ## (awaiting the asynchronous open), and every mutation batch auto-saves.
-## Node operations are applied directly; scene files are the durable record
-## (use the editor's scene history or git to roll back).
+## When an EditorUndoRedoManager is supplied, each batch is committed as one
+## undoable action on the edited scene so the user can Ctrl+Z it in the editor.
 ##
 ## Node/property handling distilled from godot-breakpoint-mcp's operations.gd
 ## and godot-mcp-bridge's tools/*.gd.
@@ -27,6 +27,12 @@ const OPEN_TIMEOUT_MS := 10_000
 const PREVIEW_FRAMES := 6
 const MAX_TREE_NODES := 400
 const MAX_SERIALIZED_PROPS := 40
+
+var _undo_redo: EditorUndoRedoManager = null
+
+
+func _init(undo_redo: EditorUndoRedoManager = null) -> void:
+	_undo_redo = undo_redo
 
 
 ## Await one editor frame (used after asynchronous scene opens / previews).
@@ -96,17 +102,20 @@ func op_edit(args: Dictionary) -> Dictionary:
 		target_path = root.scene_file_path
 
 	var results: Array = []
+	var undo_ctx := _begin_undo("MCP: edit scene", root)
 	for op_variant in ops:
 		var op: Dictionary = op_variant
-		var applied := _apply_node_op(root, op)
+		var applied := _apply_node_op(root, op, undo_ctx)
 		results.append(applied)
 		if not bool(applied.get("ok", false)):
+			_end_undo(undo_ctx)
 			var fail_save := _save_scene(root, target_path)
 			return { "ok": false, "results": results, "saved": fail_save.get("saved", false),
 				"error": "op %d (%s) failed: %s — batch stopped, earlier ops kept" % [
 					results.size(), String(op.get("op", "?")), String(applied.get("error", ""))
 				] }
 
+	_end_undo(undo_ctx)
 	var save_res := _save_scene(root, target_path)
 	var nodes: Array = []
 	_serialize_tree(root, 2, 0, nodes)
@@ -114,6 +123,7 @@ func op_edit(args: Dictionary) -> Dictionary:
 		"ok": true,
 		"results": results,
 		"saved": save_res.get("saved", false),
+		"undoable": bool(undo_ctx["recorded"]),
 		"scene": save_res.get("path", target_path),
 		"tree": nodes,
 	}
@@ -131,18 +141,24 @@ func op_tilemap(args: Dictionary) -> Dictionary:
 	if not layer is TileMapLayer:
 		return { "ok": false, "error": "node is a %s, expected TileMapLayer" % layer.get_class() }
 
+	var tile_layer := layer as TileMapLayer
+	var before_data := tile_layer.tile_map_data.duplicate()
+	var mutated := false
 	var results: Array = []
 	for op_variant in args.get("ops", []):
 		var op: Dictionary = op_variant
 		match String(op.get("op", "")):
 			"set_cell":
-				layer.set_cell(_vec2i(op.get("coords")), int(op.get("source", 0)), _vec2i(op.get("atlas")))
+				tile_layer.set_cell(_vec2i(op.get("coords")), int(op.get("source", 0)), _vec2i(op.get("atlas")))
+				mutated = true
 				results.append({ "op": "set_cell", "ok": true, "coords": op.get("coords") })
 			"set_cells":
 				var count := 0
 				for coords in op.get("cells", []):
-					layer.set_cell(_vec2i(coords), int(op.get("source", 0)), _vec2i(op.get("atlas")))
+					tile_layer.set_cell(_vec2i(coords), int(op.get("source", 0)), _vec2i(op.get("atlas")))
 					count += 1
+				if count > 0:
+					mutated = true
 				results.append({ "op": "set_cells", "ok": true, "count": count })
 			"fill_rect":
 				var from := _vec2i(op.get("from"))
@@ -150,11 +166,14 @@ func op_tilemap(args: Dictionary) -> Dictionary:
 				var count := 0
 				for y in range(mini(from.y, to.y), maxi(from.y, to.y) + 1):
 					for x in range(mini(from.x, to.x), maxi(from.x, to.x) + 1):
-						layer.set_cell(Vector2i(x, y), int(op.get("source", 0)), _vec2i(op.get("atlas")))
+						tile_layer.set_cell(Vector2i(x, y), int(op.get("source", 0)), _vec2i(op.get("atlas")))
 						count += 1
+				if count > 0:
+					mutated = true
 				results.append({ "op": "fill_rect", "ok": true, "count": count })
 			"erase_cell":
-				layer.set_cell(_vec2i(op.get("coords")), -1)
+				tile_layer.set_cell(_vec2i(op.get("coords")), -1)
+				mutated = true
 				results.append({ "op": "erase_cell", "ok": true })
 			"erase_rect":
 				var from := _vec2i(op.get("from"))
@@ -162,16 +181,27 @@ func op_tilemap(args: Dictionary) -> Dictionary:
 				var count := 0
 				for y in range(mini(from.y, to.y), maxi(from.y, to.y) + 1):
 					for x in range(mini(from.x, to.x), maxi(from.x, to.x) + 1):
-						layer.set_cell(Vector2i(x, y), -1)
+						tile_layer.set_cell(Vector2i(x, y), -1)
 						count += 1
+				if count > 0:
+					mutated = true
 				results.append({ "op": "erase_rect", "ok": true, "count": count })
 			"clear":
-				layer.clear()
+				tile_layer.clear()
+				mutated = true
 				results.append({ "op": "clear", "ok": true })
 			_:
 				results.append({ "op": op.get("op", "?"), "ok": false, "error": "unknown tilemap op" })
+	var undoable := false
+	if mutated and _undo_redo != null:
+		var after_data := tile_layer.tile_map_data.duplicate()
+		_undo_redo.create_action("MCP: edit tilemap", UndoRedo.MERGE_DISABLE, root)
+		_undo_redo.add_do_property(tile_layer, "tile_map_data", after_data)
+		_undo_redo.add_undo_property(tile_layer, "tile_map_data", before_data)
+		_undo_redo.commit_action(false)
+		undoable = true
 	var save_res := _save_scene(root, root.scene_file_path)
-	return { "ok": true, "results": results, "saved": save_res.get("saved", false) }
+	return { "ok": true, "results": results, "saved": save_res.get("saved", false), "undoable": undoable }
 
 
 func op_anim(args: Dictionary) -> Dictionary:
@@ -187,27 +217,43 @@ func op_anim(args: Dictionary) -> Dictionary:
 		return { "ok": false, "error": "node is a %s, expected AnimationPlayer" % player.get_class() }
 
 	var anim_player := player as AnimationPlayer
+	var undo_ctx := _begin_undo("MCP: edit animation", root)
 	var lib := anim_player.get_animation_library("")
 	if lib == null:
 		# A freshly added AnimationPlayer has NO default library yet —
 		# get_animation_library("") returns null and every op would null-ref.
 		lib = AnimationLibrary.new()
 		anim_player.add_animation_library("", lib)
+		if _ensure_undo_open(undo_ctx):
+			_undo_redo.add_do_method(anim_player, "add_animation_library", "", lib)
+			_undo_redo.add_undo_method(anim_player, "remove_animation_library", "")
 	var results: Array = []
 	for op_variant in args.get("ops", []):
 		var op: Dictionary = op_variant
 		match String(op.get("op", "")):
 			"create_animation":
+				var anim_name := String(op.get("name", "NewAnim"))
+				var old_anim: Animation = lib.get_animation(anim_name) if lib.has_animation(anim_name) else null
 				var anim := Animation.new()
 				anim.length = float(op.get("length", 1.0))
 				if bool(op.get("loop", false)):
 					anim.loop_mode = Animation.LOOP_LINEAR
-				lib.add_animation(String(op.get("name", "NewAnim")), anim)
+				lib.add_animation(anim_name, anim)
+				if _ensure_undo_open(undo_ctx):
+					_undo_redo.add_do_method(lib, "add_animation", anim_name, anim)
+					if old_anim != null:
+						_undo_redo.add_undo_method(lib, "add_animation", anim_name, old_anim)
+					else:
+						_undo_redo.add_undo_method(lib, "remove_animation", anim_name)
 				results.append({ "op": "create_animation", "ok": true, "name": op.get("name") })
 			"remove_animation":
 				var anim_name := String(op.get("animation", ""))
 				if lib.has_animation(anim_name):
+					var old_anim: Animation = lib.get_animation(anim_name)
 					lib.remove_animation(anim_name)
+					if _ensure_undo_open(undo_ctx):
+						_undo_redo.add_do_method(lib, "remove_animation", anim_name)
+						_undo_redo.add_undo_method(lib, "add_animation", anim_name, old_anim)
 					results.append({ "op": "remove_animation", "ok": true })
 				else:
 					results.append({ "op": "remove_animation", "ok": false, "error": "no animation %s" % anim_name })
@@ -217,38 +263,61 @@ func op_anim(args: Dictionary) -> Dictionary:
 					results.append({ "op": "add_value_track", "ok": false, "error": "no animation %s" % name })
 					continue
 				var anim: Animation = lib.get_animation(name)
-				var path_error := _check_track_path(anim_player, String(op.get("path", "")))
+				var track_path_str := String(op.get("path", ""))
+				var path_error := _check_track_path(anim_player, track_path_str)
 				if path_error != "":
 					results.append({ "op": "add_value_track", "ok": false, "error": path_error })
 					continue
 				var track := anim.add_track(Animation.TYPE_VALUE)
-				anim.track_set_path(track, String(op.get("path", "")))
+				anim.track_set_path(track, track_path_str)
 				var times: Array = op.get("times", [])
 				var values: Array = op.get("values", [])
 				var continuous := String(op.get("update_mode", "continuous")) != "discrete"
-				anim.value_track_set_update_mode(track, Animation.UPDATE_CONTINUOUS if continuous else Animation.UPDATE_DISCRETE)
-				for i in range(mini(times.size(), values.size())):
-					anim.track_insert_key(track, float(times[i]), _json_to_variant(values[i]))
-				results.append({ "op": "add_value_track", "ok": true, "path": op.get("path"), "keys": mini(times.size(), values.size()) })
+				var update_mode := Animation.UPDATE_CONTINUOUS if continuous else Animation.UPDATE_DISCRETE
+				anim.value_track_set_update_mode(track, update_mode)
+				var key_count := mini(times.size(), values.size())
+				var coerced_values: Array = []
+				for i in range(key_count):
+					var val: Variant = _json_to_variant(values[i])
+					coerced_values.append(val)
+					anim.track_insert_key(track, float(times[i]), val)
+				if _ensure_undo_open(undo_ctx):
+					_undo_redo.add_do_method(anim, "add_track", Animation.TYPE_VALUE, track)
+					_undo_redo.add_do_method(anim, "track_set_path", track, track_path_str)
+					_undo_redo.add_do_method(anim, "value_track_set_update_mode", track, update_mode)
+					for i in range(key_count):
+						_undo_redo.add_do_method(anim, "track_insert_key", track, float(times[i]), coerced_values[i])
+					_undo_redo.add_undo_method(anim, "remove_track", track)
+				results.append({ "op": "add_value_track", "ok": true, "path": op.get("path"), "keys": key_count })
 			"set_loop":
 				var name := String(op.get("animation", ""))
 				if lib.has_animation(name):
 					var anim: Animation = lib.get_animation(name)
-					anim.loop_mode = Animation.LOOP_LINEAR if bool(op.get("loop", true)) else Animation.LOOP_NONE
+					var old_mode := anim.loop_mode
+					var new_mode := Animation.LOOP_LINEAR if bool(op.get("loop", true)) else Animation.LOOP_NONE
+					anim.loop_mode = new_mode
+					if _ensure_undo_open(undo_ctx):
+						_undo_redo.add_do_property(anim, "loop_mode", new_mode)
+						_undo_redo.add_undo_property(anim, "loop_mode", old_mode)
 					results.append({ "op": "set_loop", "ok": true })
 				else:
 					results.append({ "op": "set_loop", "ok": false, "error": "no animation %s" % name })
 			"set_autoplay":
 				var name := String(op.get("animation", ""))
 				if lib.has_animation(name):
+					var old_autoplay := anim_player.autoplay
 					anim_player.autoplay = name
+					if _ensure_undo_open(undo_ctx):
+						_undo_redo.add_do_property(anim_player, "autoplay", name)
+						_undo_redo.add_undo_property(anim_player, "autoplay", old_autoplay)
 					results.append({ "op": "set_autoplay", "ok": true, "autoplay": name })
 				else:
 					results.append({ "op": "set_autoplay", "ok": false, "error": "no animation %s" % name })
 			_:
 				results.append({ "op": op.get("op", "?"), "ok": false, "error": "unknown anim op" })
+	_end_undo(undo_ctx)
 	var save_res := _save_scene(root, root.scene_file_path)
-	return { "ok": true, "results": results, "saved": save_res.get("saved", false) }
+	return { "ok": true, "results": results, "saved": save_res.get("saved", false), "undoable": bool(undo_ctx["recorded"]) }
 
 
 ## Validate a value-track path ('NodePath:property') against the live scene.
@@ -433,10 +502,49 @@ func _save_scene(root: Node, target_path: String) -> Dictionary:
 	return { "saved": false, "error": "scene was never saved to a path and no target path given" }
 
 
+# ---- Undo/Redo helpers ---------------------------------------------------------
+
+
+func _begin_undo(name: String, context: Object) -> Dictionary:
+	return { "name": name, "context": context, "open": false, "recorded": false }
+
+
+## Lazily opens the EditorUndoRedoManager action on the first actual mutation so
+## no-op or immediately-failing batches never leave an empty entry in history.
+## Uses backward_undo_ops = true so multi-op batches unwind in exact reverse.
+func _ensure_undo_open(ctx: Dictionary) -> bool:
+	if _undo_redo == null:
+		return false
+	if not bool(ctx["open"]):
+		_undo_redo.create_action(String(ctx["name"]), UndoRedo.MERGE_DISABLE, ctx["context"], true)
+		ctx["open"] = true
+	ctx["recorded"] = true
+	return true
+
+
+func _end_undo(ctx: Dictionary) -> void:
+	if bool(ctx["open"]) and _undo_redo != null:
+		# Ops were already applied live so later ops in the batch could resolve them.
+		_undo_redo.commit_action(false)
+		ctx["open"] = false
+
+
+## Collect every node in `subtree` whose owner is `root` (including `subtree`).
+## Removing a branch from the scene clears its ownership; restoring owner on
+## undo requires re-applying it to every owned descendant.
+func _collect_owned(subtree: Node, root: Node) -> Array:
+	var out: Array = []
+	if subtree.owner == root:
+		out.append(subtree)
+	for child in subtree.get_children():
+		out.append_array(_collect_owned(child, root))
+	return out
+
+
 # ---- Node ops ------------------------------------------------------------------
 
 
-func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
+func _apply_node_op(root: Node, op: Dictionary, undo_ctx: Dictionary) -> Dictionary:
 	match String(op.get("op", "")):
 		"add_node":
 			var parent := _resolve_node(root, String(op.get("parent", ".")))
@@ -465,8 +573,16 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 				parent.remove_child(node)
 				node.free()
 				return { "op": "add_node", "ok": false, "error": _unknown_error(_node_label(type, script), script != null, prop_res["unknown"]) }
-			if int(op.get("index", -1)) >= 0:
-				parent.move_child(node, int(op.get("index", 0)))
+			var target_index := int(op.get("index", -1))
+			if target_index >= 0:
+				parent.move_child(node, target_index)
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(parent, "add_child", node)
+				_undo_redo.add_do_property(node, "owner", root)
+				if target_index >= 0:
+					_undo_redo.add_do_method(parent, "move_child", node, target_index)
+				_undo_redo.add_do_reference(node)
+				_undo_redo.add_undo_method(parent, "remove_child", node)
 			return { "op": "add_node", "ok": true, "path": _path_from_root(root, node),
 				"warnings": prop_res.get("warnings", []) }
 		"remove_node":
@@ -476,8 +592,21 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 			if node == root:
 				return { "op": "remove_node", "ok": false, "error": "cannot remove the scene root" }
 			var path := String(op.get("node", ""))
-			node.get_parent().remove_child(node)
-			node.queue_free()
+			var parent := node.get_parent()
+			var old_index := node.get_index()
+			var owned := _collect_owned(node, root)
+			parent.remove_child(node)
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(parent, "remove_child", node)
+				_undo_redo.add_undo_reference(node)
+				# backward_undo_ops = true runs undo steps in reverse:
+				# add_child -> move_child -> restore owners.
+				for owned_node in owned:
+					_undo_redo.add_undo_property(owned_node, "owner", root)
+				_undo_redo.add_undo_method(parent, "move_child", node, old_index)
+				_undo_redo.add_undo_method(parent, "add_child", node)
+			else:
+				node.queue_free()
 			return { "op": "remove_node", "ok": true, "path": path }
 		"rename_node":
 			var node := _resolve_node(root, String(op.get("node", "")))
@@ -486,7 +615,12 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 			var new_name := String(op.get("new_name", ""))
 			if new_name.is_empty() or not new_name.is_valid_filename():
 				return { "op": "rename_node", "ok": false, "error": "invalid node name: %s" % new_name }
+			var old_name := node.name
 			node.name = new_name
+			var actual_name := node.name
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_property(node, "name", actual_name)
+				_undo_redo.add_undo_property(node, "name", old_name)
 			return { "op": "rename_node", "ok": true, "path": _path_from_root(root, node) }
 		"reparent_node":
 			var node := _resolve_node(root, String(op.get("node", "")))
@@ -497,22 +631,51 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 				return { "op": "reparent_node", "ok": false, "error": "new parent not found: %s" % op.get("parent", "") }
 			if node == root:
 				return { "op": "reparent_node", "ok": false, "error": "cannot reparent the scene root" }
-			node.reparent(new_parent, bool(op.get("keep_transform", true)))
-			if int(op.get("index", -1)) >= 0:
-				new_parent.move_child(node, int(op.get("index", 0)))
-			node.owner = root
+			var old_parent := node.get_parent()
+			var old_index := node.get_index()
+			var keep_transform := bool(op.get("keep_transform", true))
+			var target_index := int(op.get("index", -1))
+			var owned := _collect_owned(node, root)
+			node.reparent(new_parent, keep_transform)
+			if target_index >= 0:
+				new_parent.move_child(node, target_index)
+			for owned_node in owned:
+				owned_node.owner = root
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(node, "reparent", new_parent, keep_transform)
+				if target_index >= 0:
+					_undo_redo.add_do_method(new_parent, "move_child", node, target_index)
+				for owned_node in owned:
+					_undo_redo.add_do_property(owned_node, "owner", root)
+				# backward_undo_ops = true runs undo steps in reverse:
+				# reparent back -> restore old index -> restore owners.
+				for owned_node in owned:
+					_undo_redo.add_undo_property(owned_node, "owner", root)
+				_undo_redo.add_undo_method(old_parent, "move_child", node, old_index)
+				_undo_redo.add_undo_method(node, "reparent", old_parent, keep_transform)
 			return { "op": "reparent_node", "ok": true, "path": _path_from_root(root, node) }
 		"move_child":
 			var node := _resolve_node(root, String(op.get("node", "")))
 			if node == null or node.get_parent() == null:
 				return { "op": "move_child", "ok": false, "error": "node (or its parent) not found: %s" % op.get("node", "") }
-			node.get_parent().move_child(node, int(op.get("index", 0)))
+			var parent := node.get_parent()
+			var old_index := node.get_index()
+			var new_index := int(op.get("index", 0))
+			parent.move_child(node, new_index)
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(parent, "move_child", node, new_index)
+				_undo_redo.add_undo_method(parent, "move_child", node, old_index)
 			return { "op": "move_child", "ok": true }
 		"set_properties":
 			var node := _resolve_node(root, String(op.get("node", "")))
 			if node == null:
 				return { "op": "set_properties", "ok": false, "error": "node not found: %s" % op.get("node", "") }
 			var res := _apply_properties(node, op.get("properties", {}))
+			var changes: Array = res.get("changes", [])
+			if not changes.is_empty() and _ensure_undo_open(undo_ctx):
+				for change in changes:
+					_undo_redo.add_do_property(node, change["prop"], change["new"])
+					_undo_redo.add_undo_property(node, change["prop"], change["old"])
 			var out := { "op": "set_properties", "ok": res.get("unknown", []).is_empty(),
 				"path": String(op.get("node", "")) }
 			if not res.get("unknown", []).is_empty():
@@ -542,6 +705,11 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 				parent.remove_child(instance)
 				instance.free()
 				return { "op": "instance_scene", "ok": false, "error": error }
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(parent, "add_child", instance)
+				_undo_redo.add_do_property(instance, "owner", root)
+				_undo_redo.add_do_reference(instance)
+				_undo_redo.add_undo_method(parent, "remove_child", instance)
 			return { "op": "instance_scene", "ok": true, "path": _path_from_root(root, instance),
 				"warnings": prop_res.get("warnings", []) }
 		"attach_script":
@@ -553,7 +721,11 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 				return { "op": "attach_script", "ok": false,
 					"error": "script not found: %s (create it with the write tool first)" % op.get("script", "") }
 			var script: Script = load(script_path)
+			var old_script: Variant = node.get_script()
 			node.set_script(script)
+			if _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(node, "set_script", script)
+				_undo_redo.add_undo_method(node, "set_script", old_script)
 			return { "op": "attach_script", "ok": true, "script": script_path }
 		"connect_signal":
 			var source := _resolve_node(root, String(op.get("node", "")))
@@ -569,10 +741,12 @@ func _apply_node_op(root: Node, op: Dictionary) -> Dictionary:
 					return { "op": "connect_signal", "ok": false, "error": "target not found: %s" % op.get("target", "") }
 			var method := String(op.get("method", ""))
 			var binds: Array = op.get("binds", [])
-			if binds.is_empty():
-				source.connect(signal_name, Callable(target, method))
-			else:
-				source.connect(signal_name, Callable(target, method).bind(binds))
+			var callable := Callable(target, method) if binds.is_empty() else Callable(target, method).bind(binds)
+			var was_connected := source.is_connected(signal_name, callable)
+			source.connect(signal_name, callable)
+			if not was_connected and _ensure_undo_open(undo_ctx):
+				_undo_redo.add_do_method(source, "connect", signal_name, callable)
+				_undo_redo.add_undo_method(source, "disconnect", signal_name, callable)
 			return { "op": "connect_signal", "ok": true,
 				"connection": "%s:%s -> %s:%s" % [source.name, signal_name, target.name, method] }
 	return { "op": op.get("op", "?"), "ok": false, "error": "unknown node op: %s" % op.get("op", "?") }
@@ -596,14 +770,23 @@ func _node_label(type: String, script: Variant) -> String:
 func _apply_properties(node: Object, props: Dictionary) -> Dictionary:
 	var warnings: Array = []
 	var unknown: Array = []
+	var changes: Array = []
 	for prop_name in props.keys():
 		var prop := String(prop_name)
+		var info: Dictionary = ValueCoerce.property_info(node, prop)
+		if info.is_empty():
+			unknown.append(prop)
+			continue
+		var old_val: Variant = node.get(prop)
+		var coerced: Variant = ValueCoerce.coerce(info, old_val, props[prop_name])
 		var result: Dictionary = ValueCoerce.assign(node, prop, props[prop_name])
 		if not bool(result.get("ok", false)):
 			unknown.append(prop)
-		elif result.has("warning"):
-			warnings.append(result["warning"])
-	return { "warnings": warnings, "unknown": unknown }
+		else:
+			changes.append({ "prop": prop, "old": old_val, "new": coerced })
+			if result.has("warning"):
+				warnings.append(result["warning"])
+	return { "warnings": warnings, "unknown": unknown, "changes": changes }
 
 
 # ---- Serialization ---------------------------------------------------------------

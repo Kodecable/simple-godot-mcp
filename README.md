@@ -92,6 +92,8 @@ SIMPLE_GODOT_MCP_SELFTEST=sync godot --headless -e --path examples/dev-project
 
 `sync` covers `godot_sync_files` (change detection, untouched files, explicit paths, conflicts, `force`, deleted scripts and scenes, and that the editor's "changed on disk" dialog does not appear).
 
+`undo` checks that `godot_edit_scene` and `godot_anim_edit` batches register with `EditorUndoRedoManager` so editor Undo / Redo reverts and re-applies them cleanly.
+
 ## Layout
 
 ```

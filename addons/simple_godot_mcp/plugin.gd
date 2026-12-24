@@ -73,7 +73,7 @@ func _enter_tree() -> void:
 	_lsp.name = "LspClient"
 	add_child(_lsp)
 
-	_scene_ops = OpsScene.new()
+	_scene_ops = OpsScene.new(get_undo_redo())
 	_misc_ops = OpsMisc.new()
 	_misc_ops.setup_activity()
 	_file_sync = FileSync.new()
