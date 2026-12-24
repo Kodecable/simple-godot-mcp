@@ -78,6 +78,27 @@ func run(host: Node, _sync) -> Dictionary:
 	ov.cleanup_stale()
 	_check(not FileAccess.file_exists(override_path), "cleanup_stale did not remove override.cfg when empty")
 
+	# 5. Restart race: stale game_stopped from previous session before game_started
+	#    must NOT delete the newly injected override.cfg.
+	ov.inject()
+	_check(FileAccess.file_exists(override_path), "inject did not create override.cfg for restart test")
+	ov.on_game_stopped() # old session stopping
+	_check(FileAccess.file_exists(override_path), "stale game_stopped prematurely removed override.cfg")
+	ov.on_game_started() # new session starting
+	ov.on_game_hello()   # new session ready
+	_check(not FileAccess.file_exists(override_path), "on_game_hello did not restore override.cfg")
+
+	# 6. Crash recovery from persistent backup preserves exact user comments & formatting.
+	_write(override_path, user_content)
+	var crashed_ov = RuntimeOverride.new(host.RUNTIME_AUTOLOAD_NAME, host.RUNTIME_AUTOLOAD_PATH)
+	crashed_ov.inject()
+	# Simulate editor crash by creating a fresh RuntimeOverride without calling restore().
+	var recovered_ov = RuntimeOverride.new(host.RUNTIME_AUTOLOAD_NAME, host.RUNTIME_AUTOLOAD_PATH)
+	recovered_ov.cleanup_stale()
+	_check(FileAccess.get_file_as_string(override_path) == user_content,
+		"crash recovery did not restore exact user override.cfg from backup")
+	DirAccess.remove_absolute(override_path)
+
 	_check(not FileAccess.get_file_as_string(proj_path).contains("SimpleGodotMcpRuntime"),
 		"project.godot was modified with SimpleGodotMcpRuntime")
 

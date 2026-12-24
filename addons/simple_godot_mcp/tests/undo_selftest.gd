@@ -98,6 +98,33 @@ func run(host: Node, _sync) -> Dictionary:
 	_check(ap.has_animation("fade"), "fade animation should return after redo")
 	_check(ap.autoplay == "fade", "autoplay should be fade again after redo")
 
+	# 4. Verify op_tilemap Undo -> Redo (both empty->non-empty and non-empty->modified).
+	var add_tm = await ops.op_edit({ "scene": SCENE_PATH, "ops": [
+		{ "op": "add_node", "parent": ".", "type": "TileMapLayer", "name": "Map" },
+	] })
+	_check(bool(add_tm.get("ok", false)), "adding TileMapLayer failed: " + str(add_tm))
+	var map := root.get_node("Map") as TileMapLayer
+	var tm_res = await ops.op_tilemap({ "scene": SCENE_PATH, "node": "Map", "ops": [
+		{ "op": "set_cell", "coords": [1, 2], "source": 0, "atlas": [0, 0] },
+		{ "op": "fill_rect", "from": [0, 0], "to": [1, 1], "source": 0, "atlas": [0, 0] },
+	] })
+	_check(bool(tm_res.get("ok", false)), "op_tilemap failed: " + str(tm_res))
+	_check(bool(tm_res.get("undoable", false)), "op_tilemap should be undoable")
+	_check(map.get_used_cells().size() == 5, "op_tilemap expected 5 cells, got %d" % map.get_used_cells().size())
+
+	_check(history.undo(), "undo of op_tilemap returned false")
+	_check(map.get_used_cells().is_empty(), "op_tilemap undo did not clear cells: %s" % str(map.get_used_cells()))
+	_check(history.redo(), "redo of op_tilemap returned false")
+	_check(map.get_used_cells().size() == 5, "op_tilemap redo expected 5 cells, got %d" % map.get_used_cells().size())
+
+	var tm_res2 = await ops.op_tilemap({ "scene": SCENE_PATH, "node": "Map", "ops": [
+		{ "op": "erase_cell", "coords": [1, 2] },
+	] })
+	_check(bool(tm_res2.get("ok", false)), "op_tilemap erase failed: " + str(tm_res2))
+	_check(map.get_used_cells().size() == 4, "op_tilemap erase expected 4 cells, got %d" % map.get_used_cells().size())
+	_check(history.undo(), "undo of op_tilemap erase returned false")
+	_check(map.get_used_cells().size() == 5, "op_tilemap erase undo expected 5 cells, got %d" % map.get_used_cells().size())
+
 	_cleanup()
 	return { "completed": true, "failures": _failures }
 

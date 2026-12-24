@@ -97,7 +97,7 @@ SIMPLE_GODOT_MCP_SELFTEST=sync godot --headless -e --path examples/dev-project
 
 `file_ops` covers `godot_file_ops` (companion `.uid` handling, `res://` reference rewriting with path-boundary checks, folder moves, reference refusal on delete, open tab cleanup, `dry_run`, `force`, and protected paths).
 
-`undo` checks that `godot_edit_scene` and `godot_anim_edit` batches register with `EditorUndoRedoManager` so editor Undo / Redo reverts and re-applies them cleanly.
+`undo` checks that `godot_edit_scene`, `godot_tilemap_edit`, and `godot_anim_edit` batches register with `EditorUndoRedoManager` so editor Undo / Redo reverts and re-applies them cleanly.
 
 `override` checks that `SimpleGodotMcpRuntime` is injected via `override.cfg` without touching `project.godot`, connects the runtime bridge, cleans up afterwards, and preserves user-authored `override.cfg` entries.
 

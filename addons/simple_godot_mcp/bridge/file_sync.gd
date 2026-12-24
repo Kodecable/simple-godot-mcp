@@ -183,6 +183,18 @@ func open_script_paths() -> Array:
 	return _open_script_paths()
 
 
+## Live text of every open script that has unsaved editor changes ({res_path: text}).
+func unsaved_script_texts() -> Dictionary:
+	var unsaved := _as_set(EditorInterface.get_script_editor().get_unsaved_files())
+	var out := {}
+	for script: Script in _open_scripts():
+		var path: String = script.resource_path
+		if unsaved.has(path):
+			var te := _tab_text_edit(script)
+			out[path] = te.text if te != null else script.source_code
+	return out
+
+
 # ---- Internals --------------------------------------------------------------------
 
 

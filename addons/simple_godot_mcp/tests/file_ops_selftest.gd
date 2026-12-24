@@ -40,11 +40,12 @@ func run(host: Node, sync) -> Dictionary:
 
 	var ops = FileOps.new(sync)
 
-	# 1. Protected path refusal.
-	var bad_move: Dictionary = ops.move([{ "from": "res://project.godot", "to": DIR + "/project.godot" }])
-	_check(not bool(bad_move.get("ok", false)), "move of project.godot should be refused")
-	var bad_del: Dictionary = ops.delete(["res://project.godot"], true, false, false)
-	_check(not bool(bad_del.get("ok", false)), "delete of project.godot should be refused")
+	# 1. Protected path refusal (including traversal variants, parent dirs, and .git).
+	for bad_src in ["res://project.godot", "res://./project.godot", "res://addons/./simple_godot_mcp/plugin.gd", "res://addons", "res://.git"]:
+		var bad_move: Dictionary = ops.move([{ "from": bad_src, "to": DIR + "/stolen" }])
+		_check(not bool(bad_move.get("ok", false)), "move of protected path '%s' should be refused" % bad_src)
+	var bad_del: Dictionary = ops.delete(["res://./project.godot"], true, false, false)
+	_check(not bool(bad_del.get("ok", false)), "delete of res://./project.godot should be refused")
 	var bad_dir_del: Dictionary = ops.delete([DIR + "/sub"], true, false, false)
 	_check(not bool(bad_dir_del.get("ok", false)), "delete of directory should be refused")
 
@@ -96,6 +97,34 @@ func run(host: Node, sync) -> Dictionary:
 	var forced_del: Dictionary = ops.delete([moved_in_folder], true, false, false)
 	_check(bool(forced_del.get("ok", false)), "forced delete failed: " + str(forced_del))
 	_check(not FileAccess.file_exists(moved_in_folder), "forced-deleted file still exists")
+
+	# 8. Move imported asset with .import companion: .import must move to the NEW
+	#    path with updated source_file and NOT be recreated at the old path.
+	var asset_old := DIR + "/tex.png"
+	var asset_new := DIR + "/tex_moved.png"
+	_write(asset_old, "fake-png")
+	_write(asset_old + ".import", '[remap]\nimporter="texture"\n\n[deps]\nsource_file="%s"\n' % asset_old)
+	var imp_move: Dictionary = ops.move([{ "from": asset_old, "to": asset_new }])
+	_check(bool(imp_move.get("ok", false)), "move of imported asset failed: " + str(imp_move))
+	_check(not FileAccess.file_exists(asset_old + ".import"), "old .import file was recreated at old path")
+	_check(FileAccess.file_exists(asset_new + ".import"), "new .import file missing")
+	var new_imp_text := FileAccess.get_file_as_string(asset_new + ".import")
+	_check(new_imp_text.contains('source_file="%s"' % asset_new), "new .import still points to old source_file:\n" + new_imp_text)
+
+	# 9. Move empty folder: destination folder must exist and source folder removed.
+	var empty_src := DIR + "/empty_src"
+	var empty_dst := DIR + "/empty_dst"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(empty_src))
+	var empty_move: Dictionary = ops.move([{ "from": empty_src, "to": empty_dst }])
+	_check(bool(empty_move.get("ok", false)), "move of empty folder failed: " + str(empty_move))
+	_check(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(empty_dst)), "empty folder destination was not created")
+	_check(not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(empty_src)), "empty folder source was not removed")
+
+	# 10. Unicode & preceding boundary checks.
+	var bound_text := 'preload("res://a.gd") "myres://a.gd" "res://a.gd中文"'
+	var bound_out := FileOps._replace_res_path(bound_text, "res://a.gd", "res://b.gd")
+	_check(bound_out == 'preload("res://b.gd") "myres://a.gd" "res://a.gd中文"',
+		"boundary replacement wrong: " + bound_out)
 
 	_cleanup()
 	return { "completed": true, "failures": _failures }

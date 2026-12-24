@@ -11,8 +11,10 @@ extends RefCounted
 ##
 ## Scene targets auto-open when they are not the currently edited scene
 ## (awaiting the asynchronous open), and every mutation batch auto-saves.
-## When an EditorUndoRedoManager is supplied, each batch is committed as one
-## undoable action on the edited scene so the user can Ctrl+Z it in the editor.
+## When an EditorUndoRedoManager is supplied, node/tilemap/animation mutations
+## in a batch are committed as one undoable action on the edited scene so the
+## user can Ctrl+Z them in the editor. (`create_scene` creates the file on disk
+## and is not itself undoable; subsequent ops in the same batch are.)
 ##
 ## Node/property handling distilled from godot-breakpoint-mcp's operations.gd
 ## and godot-mcp-bridge's tools/*.gd.
@@ -196,8 +198,14 @@ func op_tilemap(args: Dictionary) -> Dictionary:
 	if mutated and _undo_redo != null:
 		var after_data := tile_layer.tile_map_data.duplicate()
 		_undo_redo.create_action("MCP: edit tilemap", UndoRedo.MERGE_DISABLE, root)
-		_undo_redo.add_do_property(tile_layer, "tile_map_data", after_data)
-		_undo_redo.add_undo_property(tile_layer, "tile_map_data", before_data)
+		# TileMapLayer ignores an empty PackedByteArray on tile_map_data=, so
+		# clear() first and only assign non-empty snapshots.
+		_undo_redo.add_do_method(tile_layer, "clear")
+		if not after_data.is_empty():
+			_undo_redo.add_do_property(tile_layer, "tile_map_data", after_data)
+		_undo_redo.add_undo_method(tile_layer, "clear")
+		if not before_data.is_empty():
+			_undo_redo.add_undo_property(tile_layer, "tile_map_data", before_data)
 		_undo_redo.commit_action(false)
 		undoable = true
 	var save_res := _save_scene(root, root.scene_file_path)
@@ -217,8 +225,11 @@ func op_anim(args: Dictionary) -> Dictionary:
 		return { "ok": false, "error": "node is a %s, expected AnimationPlayer" % player.get_class() }
 
 	var anim_player := player as AnimationPlayer
-	var undo_ctx := _begin_undo("MCP: edit animation", root)
 	var lib := anim_player.get_animation_library("")
+	var hist_err := _check_anim_history(root, anim_player, lib)
+	if hist_err != "":
+		return { "ok": false, "error": hist_err }
+	var undo_ctx := _begin_undo("MCP: edit animation", root)
 	if lib == null:
 		# A freshly added AnimationPlayer has NO default library yet —
 		# get_animation_library("") returns null and every op would null-ref.
@@ -529,16 +540,36 @@ func _end_undo(ctx: Dictionary) -> void:
 		ctx["open"] = false
 
 
-## Collect every node in `subtree` whose owner is `root` (including `subtree`).
-## Removing a branch from the scene clears its ownership; restoring owner on
-## undo requires re-applying it to every owned descendant.
-func _collect_owned(subtree: Node, root: Node) -> Array:
+## Collect every node in `subtree` that has a non-null owner (including
+## `subtree`), preserving each node's original owner so undo restores both
+## scene-root-owned nodes and any nested/instanced owners accurately.
+func _collect_owners(subtree: Node) -> Array:
 	var out: Array = []
-	if subtree.owner == root:
-		out.append(subtree)
+	if subtree.owner != null:
+		out.append({ "node": subtree, "owner": subtree.owner })
 	for child in subtree.get_children():
-		out.append_array(_collect_owned(child, root))
+		out.append_array(_collect_owners(child))
 	return out
+
+
+## Detect cross-scene UndoRedo history mismatch before mutating an
+## AnimationPlayer's library/animations (e.g. a shared embedded resource owned
+## by another open scene). Returns "" when safe, else an error message.
+func _check_anim_history(root: Node, anim_player: AnimationPlayer, lib: AnimationLibrary) -> String:
+	if _undo_redo == null:
+		return ""
+	var root_hist := _undo_redo.get_object_history_id(root)
+	if lib != null:
+		var lib_hist := _undo_redo.get_object_history_id(lib)
+		if lib_hist > 0 and lib_hist != root_hist:
+			return "AnimationLibrary belongs to another open scene's undo history; edit it in its owning scene"
+		for anim_name in lib.get_animation_list():
+			var anim: Animation = lib.get_animation(anim_name)
+			if anim != null:
+				var anim_hist := _undo_redo.get_object_history_id(anim)
+				if anim_hist > 0 and anim_hist != root_hist:
+					return "Animation '%s' belongs to another open scene's undo history; edit it in its owning scene" % anim_name
+	return ""
 
 
 # ---- Node ops ------------------------------------------------------------------
@@ -594,15 +625,15 @@ func _apply_node_op(root: Node, op: Dictionary, undo_ctx: Dictionary) -> Diction
 			var path := String(op.get("node", ""))
 			var parent := node.get_parent()
 			var old_index := node.get_index()
-			var owned := _collect_owned(node, root)
+			var owners := _collect_owners(node)
 			parent.remove_child(node)
 			if _ensure_undo_open(undo_ctx):
 				_undo_redo.add_do_method(parent, "remove_child", node)
 				_undo_redo.add_undo_reference(node)
 				# backward_undo_ops = true runs undo steps in reverse:
-				# add_child -> move_child -> restore owners.
-				for owned_node in owned:
-					_undo_redo.add_undo_property(owned_node, "owner", root)
+				# add_child -> move_child -> restore original owners.
+				for entry in owners:
+					_undo_redo.add_undo_property(entry["node"], "owner", entry["owner"])
 				_undo_redo.add_undo_method(parent, "move_child", node, old_index)
 				_undo_redo.add_undo_method(parent, "add_child", node)
 			else:
@@ -635,22 +666,22 @@ func _apply_node_op(root: Node, op: Dictionary, undo_ctx: Dictionary) -> Diction
 			var old_index := node.get_index()
 			var keep_transform := bool(op.get("keep_transform", true))
 			var target_index := int(op.get("index", -1))
-			var owned := _collect_owned(node, root)
+			var owners := _collect_owners(node)
 			node.reparent(new_parent, keep_transform)
 			if target_index >= 0:
 				new_parent.move_child(node, target_index)
-			for owned_node in owned:
-				owned_node.owner = root
+			for entry in owners:
+				(entry["node"] as Node).owner = entry["owner"]
 			if _ensure_undo_open(undo_ctx):
 				_undo_redo.add_do_method(node, "reparent", new_parent, keep_transform)
 				if target_index >= 0:
 					_undo_redo.add_do_method(new_parent, "move_child", node, target_index)
-				for owned_node in owned:
-					_undo_redo.add_do_property(owned_node, "owner", root)
+				for entry in owners:
+					_undo_redo.add_do_property(entry["node"], "owner", entry["owner"])
 				# backward_undo_ops = true runs undo steps in reverse:
-				# reparent back -> restore old index -> restore owners.
-				for owned_node in owned:
-					_undo_redo.add_undo_property(owned_node, "owner", root)
+				# reparent back -> restore old index -> restore original owners.
+				for entry in owners:
+					_undo_redo.add_undo_property(entry["node"], "owner", entry["owner"])
 				_undo_redo.add_undo_method(old_parent, "move_child", node, old_index)
 				_undo_redo.add_undo_method(node, "reparent", old_parent, keep_transform)
 			return { "op": "reparent_node", "ok": true, "path": _path_from_root(root, node) }

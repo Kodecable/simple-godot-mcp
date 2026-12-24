@@ -200,8 +200,15 @@ func _prepare_runtime_launch() -> void:
 
 
 func _on_relay_game_event(event: String, _data: Dictionary) -> void:
-	if (event == "game_hello" or event == "game_stopped") and _runtime_override != null:
-		_runtime_override.restore()
+	if _runtime_override == null:
+		return
+	match event:
+		"game_started":
+			_runtime_override.on_game_started()
+		"game_hello":
+			_runtime_override.on_game_hello()
+		"game_stopped":
+			_runtime_override.on_game_stopped()
 
 
 # ---- LSP / DAP ports ---------------------------------------------------------------

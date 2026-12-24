@@ -232,6 +232,8 @@ func _debug_control(args: Dictionary) -> Dictionary:
 			if bool(reply.get("ok", false)) and reply.get("state") == "running":
 				return Result.fail("step_out did not settle — the calling frame is engine C++ (e.g. stepping out of _physics_process into the frame loop): there is no outer GDScript frame to stop in. Use step_over instead.")
 		"restart":
+			if _before_launch.is_valid():
+				_before_launch.call()
 			reply = await _dap.restart_session(wait_ms)
 		"stop":
 			await _dap.terminate_session()
