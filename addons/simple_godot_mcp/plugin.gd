@@ -18,6 +18,7 @@ const OpsScene := preload("res://addons/simple_godot_mcp/bridge/ops_scene.gd")
 const OpsMisc := preload("res://addons/simple_godot_mcp/bridge/ops_misc.gd")
 const FileSync := preload("res://addons/simple_godot_mcp/bridge/file_sync.gd")
 const ExportAutoloadStrip := preload("res://addons/simple_godot_mcp/bridge/export_autoload_strip.gd")
+const RuntimeOverride := preload("res://addons/simple_godot_mcp/bridge/runtime_override.gd")
 const ToolsScene := preload("res://addons/simple_godot_mcp/tools/tools_scene.gd")
 const ToolsRun := preload("res://addons/simple_godot_mcp/tools/tools_run.gd")
 const ToolsDebug := preload("res://addons/simple_godot_mcp/tools/tools_debug.gd")
@@ -46,6 +47,7 @@ var _scene_ops
 var _misc_ops
 var _file_sync
 var _export_strip
+var _runtime_override
 
 var _attempted_port := 0
 var _watch_elapsed := 0.0
@@ -60,6 +62,10 @@ func _enter_tree() -> void:
 
 	_export_strip = ExportAutoloadStrip.new(RUNTIME_AUTOLOAD_NAME)
 	add_export_plugin(_export_strip)
+
+	_runtime_override = RuntimeOverride.new(RUNTIME_AUTOLOAD_NAME, RUNTIME_AUTOLOAD_PATH)
+	_runtime_override.cleanup_stale()
+	_relay.game_event.connect(_on_relay_game_event)
 
 	_runtime = RuntimeBridge.new()
 	_runtime.name = "RuntimeBridge"
@@ -87,7 +93,7 @@ func _enter_tree() -> void:
 	_registry = ToolRegistry.new()
 	_registry.add_group(ToolsScene.new(_scene_ops, _misc_ops, self))
 	_registry.add_group(ToolsRun.new(_runtime, _misc_ops, _lsp))
-	_registry.add_group(ToolsDebug.new(_dap, _runtime, _misc_ops))
+	_registry.add_group(ToolsDebug.new(_dap, _runtime, _misc_ops, Callable(self, "_prepare_runtime_launch")))
 	_registry.add_group(ToolsEnv.new(_runtime, _misc_ops, _dap, _lsp, _file_sync, Callable(self, "_port_report")))
 
 	_server = McpServer.new()
@@ -122,6 +128,14 @@ func _exit_tree() -> void:
 	if _export_strip != null:
 		remove_export_plugin(_export_strip)
 		_export_strip = null
+	if _runtime_override != null:
+		_runtime_override.restore()
+		_runtime_override = null
+
+
+func _build() -> bool:
+	_prepare_runtime_launch()
+	return true
 
 
 func _process(delta: float) -> void:
@@ -132,6 +146,8 @@ func _process(delta: float) -> void:
 	_refresh_service_ports()
 	_apply_port_setting()
 	_file_sync.snapshot_missing()
+	if _runtime_override != null:
+		_runtime_override.restore_if_expired()
 
 
 # ---- Port setting ---------------------------------------------------------------
@@ -164,7 +180,6 @@ func _apply_port_setting() -> void:
 	_attempted_port = wanted
 	if wanted <= 0:
 		return
-	_ensure_runtime_autoload()
 	var err: Error = _server.start(wanted)
 	if err != OK:
 		push_error("[simple-godot-mcp] cannot listen on 127.0.0.1:%d (%s). Free the port or change %s." % [wanted, error_string(err), SETTING_PORT])
@@ -176,14 +191,14 @@ func _port_report() -> Dictionary:
 	return { "mcp": _attempted_port if _server != null and _server.is_listening() else 0, "lsp": _ports["lsp"], "dap": _ports["dap"] }
 
 
-## The game-side runtime bridge must exist as a project autoload so running
-## games can answer runtime ops (screenshots, input, inspection). Exports drop
-## it again (bridge/export_autoload_strip.gd). Idempotent.
-func _ensure_runtime_autoload() -> void:
-	if ProjectSettings.has_setting("autoload/%s" % RUNTIME_AUTOLOAD_NAME):
-		return
-	ProjectSettings.set_setting("autoload/%s" % RUNTIME_AUTOLOAD_NAME, "*%s" % RUNTIME_AUTOLOAD_PATH)
-	ProjectSettings.save()
+func _prepare_runtime_launch() -> void:
+	if _runtime_override != null and _configured_port() > 0:
+		_runtime_override.inject()
+
+
+func _on_relay_game_event(event: String, _data: Dictionary) -> void:
+	if (event == "game_hello" or event == "game_stopped") and _runtime_override != null:
+		_runtime_override.restore()
 
 
 # ---- LSP / DAP ports ---------------------------------------------------------------

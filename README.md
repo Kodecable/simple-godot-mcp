@@ -24,7 +24,7 @@ Claude Code / other MCP client ──HTTP POST /mcp──►  Godot editor (this
 
    Claude Code started in the project directory loads it (interactive sessions ask for approval once; `claude -p` loads it without asking).
 
-On first use the plugin also registers the `SimpleGodotMcpRuntime` autoload, the game-side half that answers screenshots, input and inspection requests. It stays inert unless the game runs with a debugger session (as when launched from the editor), and exports leave it out; see [Exporting](#exporting).
+Before launching the game from the editor, the plugin temporarily injects the `SimpleGodotMcpRuntime` autoload through `override.cfg` (preserving any existing user entries) and restores it as soon as the game connects — so `project.godot` is never modified and exports stay clean; see [Exporting](#exporting).
 
 ## Behavior
 
@@ -94,6 +94,8 @@ SIMPLE_GODOT_MCP_SELFTEST=sync godot --headless -e --path examples/dev-project
 
 `undo` checks that `godot_edit_scene` and `godot_anim_edit` batches register with `EditorUndoRedoManager` so editor Undo / Redo reverts and re-applies them cleanly.
 
+`override` checks that `SimpleGodotMcpRuntime` is injected via `override.cfg` without touching `project.godot`, connects the runtime bridge, cleans up afterwards, and preserves user-authored `override.cfg` entries.
+
 ## Layout
 
 ```
@@ -113,7 +115,7 @@ DAP/LSP client behavior, the runtime-bridge pattern and the activity feed come f
 
 ## Exporting
 
-The addon never runs in an exported game. During an export the plugin removes the `SimpleGodotMcpRuntime` autoload from the editor's in-memory project settings and restores it afterwards, so builds don't register it and `project.godot` is left unchanged.
+The addon never runs in an exported game. The runtime autoload is injected only through a temporary `override.cfg` during editor runs and never written to `project.godot` (for projects that still have `SimpleGodotMcpRuntime` in `project.godot` from an older version, the export plugin also strips it in memory during export and restores it afterwards).
 
 Exports still include the addon's files by default. To leave them all out, add this to the export preset's **Resources → Filters to exclude files**:
 

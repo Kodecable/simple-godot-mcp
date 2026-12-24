@@ -16,12 +16,14 @@ const NO_SESSION := "no debug session and no game running — start one with god
 var _dap
 var _runtime
 var _misc_ops
+var _before_launch: Callable
 
 
-func _init(dap, runtime, misc_ops) -> void:
+func _init(dap, runtime, misc_ops, before_launch: Callable = Callable()) -> void:
 	_dap = dap
 	_runtime = runtime
 	_misc_ops = misc_ops
+	_before_launch = before_launch
 
 
 func definitions() -> Array:
@@ -181,6 +183,8 @@ func _debug_set(args: Dictionary) -> Dictionary:
 				summary += "; adapter dropped modifiers: %s" % ", ".join(PackedStringArray(dropped))
 			return Result.report(summary, result)
 		"launch":
+			if _before_launch.is_valid():
+				_before_launch.call()
 			var launch_args := { "project": ProjectSettings.globalize_path("res://").trim_suffix("/") }
 			if str(args.get("scene", "")) != "":
 				launch_args["scene"] = args["scene"]
@@ -195,6 +199,8 @@ func _debug_set(args: Dictionary) -> Dictionary:
 				result["warning"] = "adapter did not emit initialized; breakpoints may not bind"
 			return Result.report("debug session %s" % _dap.state, result)
 		"restart":
+			if _before_launch.is_valid():
+				_before_launch.call()
 			var restarted: Dictionary = await _dap.restart_session(15_000)
 			if not bool(restarted.get("ok", false)):
 				return _fail_reply(restarted)
